@@ -1,6 +1,7 @@
 'use strict'
 
 const test = require('node:test')
+const { once } = require('node:events')
 const fs = require('node:fs')
 const proxyquire = require('proxyquire')
 const SonicBoom = require('../')
@@ -225,6 +226,47 @@ for (const contentMode of ['utf8', 'buffer']) {
       })
       completeWrite()
     })
+  })
+
+  test(`flushSync resumes a split character after an error with an async write in flight (${contentMode})`, async (t) => {
+    const fakeFs = Object.create(fs)
+    const SonicBoom = proxyquire('../', { 'node:fs': fakeFs })
+
+    let completeWrite
+    fakeFs.write = (fd, data, ...args) => {
+      const cb = args.pop()
+      const n = fs.writeSync(fd, data)
+      // Commit the first write but hold its callback through both flushes.
+      completeWrite = () => cb(null, n)
+      fakeFs.write = fs.write
+    }
+
+    const error = Object.assign(new Error('write failed'), { code: 'EIO' })
+    fakeFs.writeSync = (fd, data) => {
+      fakeFs.writeSync = () => { throw error }
+      // Stop after the first byte of 中.
+      return fs.writeSync(fd, Buffer.from(data).subarray(0, 4))
+    }
+
+    const dest = file()
+    const fd = fs.openSync(dest, 'w')
+    const stream = new SonicBoom({ fd, contentMode })
+    t.after(() => stream.destroy())
+
+    stream.write(toData('head\n'))
+    stream.write(toData('abc中def\n'))
+    t.assert.throws(() => stream.flushSync(), error)
+    t.assert.deepEqual(fs.readFileSync(dest), Buffer.from([...Buffer.from('head\nabc'), 0xe4]))
+
+    fakeFs.writeSync = fs.writeSync
+    stream.write(toData('next\n'))
+    stream.flushSync()
+
+    const closed = once(stream, 'close')
+    stream.end()
+    completeWrite()
+    await closed
+    t.assert.deepEqual(fs.readFileSync(dest), Buffer.from('head\nabc中def\nnext\n'))
   })
 
   test(`flushSync while waiting to retry EAGAIN writes everything in order (${contentMode})`, (t, end) => {
