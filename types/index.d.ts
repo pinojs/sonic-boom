@@ -5,8 +5,7 @@
 
 import { EventEmitter } from 'events';
 
-export default SonicBoom;
-export type SonicBoomOpts = {
+type SonicBoomOpts = {
     fd?: number | string | symbol
     dest?: string | number
     maxLength?: number
@@ -22,7 +21,7 @@ export type SonicBoomOpts = {
     retryEAGAIN?: (err: Error, writeBufferLen: number, remainingBufferLen: number) => boolean
 }
 
-export class SonicBoom extends EventEmitter {
+declare class SonicBoom extends EventEmitter {
     /**
      * Creates a new instance of SonicBoom.
      */
@@ -59,3 +58,10 @@ export class SonicBoom extends EventEmitter {
      */
     destroy(): void;
 }
+
+// index.js sets module.exports to the class itself, with `SonicBoom` and `default` aliases
+declare namespace SonicBoom {
+    export { SonicBoomOpts, SonicBoom, SonicBoom as default };
+}
+
+export = SonicBoom;

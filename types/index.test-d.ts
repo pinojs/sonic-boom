@@ -14,6 +14,7 @@ expectType<SonicBoom>( new SonicBoomStar.SonicBoom({ fd: 1}));
 expectType<SonicBoom>( new SonicBoomStar.default({ fd: 1}));
 expectType<SonicBoom>( new SonicBoomCjsImport.SonicBoom({ fd: 1}));
 expectType<SonicBoom>( new SonicBoomCjsImport.default({ fd: 1}));
+expectType<SonicBoom>( new SonicBoomCjsImport({ fd: 1}));
 expectType<any>( new SonicBoomCjs({ fd: 1}));
 expectType<any>( new SonicBoomCjsNamed({ fd: 1}));
 
