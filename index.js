@@ -975,6 +975,6 @@ function actualClose (sonic) {
  * - `import { SonicBoom } from 'sonic-boom'`
  * - `import SonicBoom from 'sonic-boom'`
  */
-SonicBoom.SonicBoom = SonicBoom
-SonicBoom.default = SonicBoom
 module.exports = SonicBoom
+module.exports.SonicBoom = SonicBoom
+module.exports.default = SonicBoom
