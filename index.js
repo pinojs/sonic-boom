@@ -140,6 +140,7 @@ function SonicBoom (opts) {
   this._len = 0
   this.fd = -1
   this._bufs = []
+  this._tailBytes = 0
   this._lens = []
   this._writing = false
   this._ending = false
@@ -431,22 +432,28 @@ function write (data) {
   }
 
   data = '' + data
-  const dataLen = Buffer.byteLength(data)
-  const len = this._len + dataLen
   const bufs = this._bufs
+  const tail = bufs.length > 0 ? bufs[bufs.length - 1] : undefined
+  let dataLen = Buffer.byteLength(data)
+  const append = typeof tail === 'string' && this._tailBytes + dataLen <= this.maxWrite
+  // Two lone surrogates take three UTF-8 bytes each, but only four when joined.
+  if (append && (data.charCodeAt(0) & 0xfc00) === 0xdc00 &&
+      (tail.charCodeAt(tail.length - 1) & 0xfc00) === 0xd800) {
+    dataLen -= 2
+  }
+  const len = this._len + dataLen
 
   if (this.maxLength && len > this.maxLength) {
     this.emit('drop', data)
     return this._len < this._hwm
   }
 
-  if (
-    bufs.length === 0 ||
-    Buffer.byteLength(bufs[bufs.length - 1]) + dataLen > this.maxWrite
-  ) {
-    bufs.push(data)
+  if (append) {
+    bufs[bufs.length - 1] = tail + data
+    this._tailBytes += dataLen
   } else {
-    bufs[bufs.length - 1] += data
+    bufs.push(data)
+    this._tailBytes = dataLen
   }
 
   this._len = len
@@ -583,6 +590,7 @@ function flush (cb) {
 
   if (this._bufs.length === 0) {
     this._bufs.push('')
+    this._tailBytes = 0
   }
 
   this._actualWrite()
@@ -759,6 +767,7 @@ function flushSync () {
     // Unless an fs.write() of _writingBuf is in flight, its unwritten
     // remainder must be written first to preserve ordering.
     if (state !== kFlushSyncInFlight && this._writingBuf.length > 0) {
+      if (this._bufs.length === 0) this._tailBytes = Buffer.byteLength(this._writingBuf)
       this._bufs.unshift(this._writingBuf)
       this._writingBuf = ''
     }
