@@ -1,6 +1,7 @@
 'use strict'
 
 const test = require('node:test')
+const { once } = require('node:events')
 const fs = require('node:fs')
 const proxyquire = require('proxyquire')
 const SonicBoom = require('../')
@@ -342,6 +343,52 @@ for (const sync in [true, false]) {
     })
   })
 }
+
+for (const sync of [false, true]) {
+  test(`maxLength counts a surrogate pair split across writes (sync: ${sync})`, async (t) => {
+    const dest = file()
+    const fd = fs.openSync(dest, 'w')
+    const stream = new SonicBoom({ fd, sync, minLength: 7, maxWrite: 8, maxLength: 4 })
+    const dropped = []
+    stream.on('drop', data => dropped.push(data))
+
+    stream.write('\ud83d')
+    stream.write('')
+    stream.write('\udce6')
+    stream.write('!')
+    const closed = once(stream, 'close')
+    stream.end()
+    await closed
+
+    t.assert.deepStrictEqual(dropped, ['!'])
+    t.assert.deepStrictEqual(fs.readFileSync(dest), Buffer.from('📦'))
+  })
+}
+
+test('keeps UTF-8 byte boundaries when batching queued strings', async (t) => {
+  const dest = file()
+  const stream = new SonicBoom({ dest, minLength: 7, maxWrite: 8 })
+  const writes = []
+  stream.on('write', bytes => {
+    writes.push(bytes)
+    if (bytes === 0) stream.destroy() // Stop if end() keeps trying to flush an empty queue.
+  })
+
+  // Queue everything before the file opens so that several batches accumulate.
+  stream.write('é\ud83d')
+  stream.write('\udce6')
+  stream.write('ab')
+  stream.write('éé\ud83d')
+  stream.write('\udce6')
+  stream.write('x')
+  const closed = once(stream, 'close')
+  stream.end()
+  await closed
+
+  t.assert.deepStrictEqual(writes, [8, 7, 4])
+  const expected = ['é📦ab', 'éé\ud83d', '\udce6x'].map(chunk => Buffer.from(chunk))
+  t.assert.deepStrictEqual(fs.readFileSync(dest), Buffer.concat(expected))
+})
 
 test('write buffers that are not totally written', (t, end) => {
   t.plan(9)
