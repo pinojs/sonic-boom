@@ -52,6 +52,68 @@ function isIgnorableFsyncError (err) {
 const [major, minor] = (process.versions.node || '0.0').split('.').map(Number)
 const kCopyBuffer = major >= 22 && minor >= 7
 
+function writeWithPos (fd, buf, pos, cb) {
+  if (Buffer.isBuffer(buf)) {
+    return fs.write(fd, buf, 0, buf.length, pos, cb)
+  }
+  return fs.write(fd, buf, pos, 'utf8', cb)
+}
+
+function writeSyncWithPos (fd, buf, pos) {
+  if (Buffer.isBuffer(buf)) {
+    return fs.writeSync(fd, buf, 0, buf.length, pos)
+  }
+  return fs.writeSync(fd, buf, pos, 'utf8')
+}
+
+function writingBufByteLength (buf) {
+  return Buffer.isBuffer(buf) ? buf.length : Buffer.byteLength(buf)
+}
+
+function finishInFlightPos (sonic) {
+  if (sonic._nextPos !== null) {
+    sonic._pos = sonic._nextPos
+    sonic._nextPos = null
+  }
+  sonic._writingPos = null
+}
+
+function getFlushSyncPos (sonic, inFlight) {
+  if (sonic._pos === null) {
+    return null
+  }
+  if (inFlight) {
+    if (sonic._nextPos === null) {
+      // Reserve [writingPos, writingPos + rem) for the in-flight async write
+      // so flushSync writes after it instead of overlapping or leaving holes.
+      const base = sonic._writingPos !== null ? sonic._writingPos : sonic._pos
+      sonic._nextPos = base + writingBufByteLength(sonic._writingBuf)
+    }
+    return sonic._nextPos
+  }
+  return sonic._writingPos !== null ? sonic._writingPos : sonic._pos
+}
+
+function advanceFlushSyncPos (sonic, inFlight, remainingInFlight, n) {
+  if (inFlight) {
+    sonic._nextPos += n
+    return remainingInFlight
+  }
+  if (remainingInFlight > 0 && sonic._writingPos !== null) {
+    sonic._writingPos += n
+    remainingInFlight -= n
+    if (sonic._nextPos === null) {
+      sonic._pos = sonic._writingPos
+    }
+    if (remainingInFlight <= 0) {
+      finishInFlightPos(sonic)
+    }
+    return remainingInFlight
+  }
+  sonic._pos += n
+  return remainingInFlight
+}
+
 function openFile (file, sonic) {
   sonic._opening = true
   sonic._writing = true
@@ -60,7 +122,7 @@ function openFile (file, sonic) {
   // NOTE: 'error' and 'ready' events emitted below only relevant when sonic.sync===false
   // for sync mode, there is no way to add a listener that will receive these
 
-  function fileOpened (err, fd) {
+  function fileOpened (err, fd, pos) {
     if (err) {
       sonic._reopening = false
       sonic._writing = false
@@ -82,6 +144,9 @@ function openFile (file, sonic) {
 
     sonic.fd = fd
     sonic.file = file
+    sonic._pos = pos
+    sonic._writingPos = null
+    sonic._nextPos = null
     sonic._reopening = false
     sonic._opening = false
     sonic._writing = false
@@ -113,18 +178,42 @@ function openFile (file, sonic) {
     try {
       if (sonic.mkdir) fs.mkdirSync(path.dirname(file), { recursive: true })
       const fd = fs.openSync(file, flags, mode)
-      fileOpened(null, fd)
+      let pos = null
+      if (!sonic.append) {
+        try {
+          const stat = fs.fstatSync(fd)
+          if (stat.isFile()) {
+            pos = stat.size
+          }
+        } catch {
+          pos = null
+        }
+      }
+      fileOpened(null, fd, pos)
     } catch (err) {
       fileOpened(err)
       throw err
     }
-  } else if (sonic.mkdir) {
-    fs.mkdir(path.dirname(file), { recursive: true }, (err) => {
-      if (err) return fileOpened(err)
-      fs.open(file, flags, mode, fileOpened)
-    })
   } else {
-    fs.open(file, flags, mode, fileOpened)
+    const onOpen = (err, fd) => {
+      if (err) return fileOpened(err)
+      // In append mode (O_APPEND), keep position null so POSIX/macOS pwrite
+      // does not bypass O_APPEND and overwrite from an explicit offset.
+      if (sonic.append) return fileOpened(null, fd, null)
+      fs.fstat(fd, (statErr, stat) => {
+        const pos = !statErr && stat?.isFile() ? stat.size : null
+        fileOpened(null, fd, pos)
+      })
+    }
+
+    if (sonic.mkdir) {
+      fs.mkdir(path.dirname(file), { recursive: true }, (err) => {
+        if (err) return fileOpened(err)
+        fs.open(file, flags, mode, onOpen)
+      })
+    } else {
+      fs.open(file, flags, mode, onOpen)
+    }
   }
 }
 
@@ -139,6 +228,9 @@ function SonicBoom (opts) {
 
   this._len = 0
   this.fd = -1
+  this._pos = null
+  this._writingPos = null
+  this._nextPos = null
   this._bufs = []
   this._lens = []
   this._writing = false
@@ -182,26 +274,16 @@ function SonicBoom (opts) {
     this.flush = flushBuffer
     this.flushSync = flushBufferSync
     this._actualWrite = actualWriteBuffer
-    fsWriteSync = () => fs.writeSync(this.fd, this._writingBuf)
-    fsWrite = () => fs.write(this.fd, this._writingBuf, this.release)
+    fsWriteSync = () => fs.writeSync(this.fd, this._writingBuf, 0, this._writingBuf.length, this._pos)
+    fsWrite = () => fs.write(this.fd, this._writingBuf, 0, this._writingBuf.length, this._writingPos !== null ? this._writingPos : this._pos, this.release)
   } else if (contentMode === undefined || contentMode === kContentModeUtf8) {
     this._writingBuf = ''
     this.write = write
     this.flush = flush
     this.flushSync = flushSync
     this._actualWrite = actualWrite
-    fsWriteSync = () => {
-      if (Buffer.isBuffer(this._writingBuf)) {
-        return fs.writeSync(this.fd, this._writingBuf)
-      }
-      return fs.writeSync(this.fd, this._writingBuf, 'utf8')
-    }
-    fsWrite = () => {
-      if (Buffer.isBuffer(this._writingBuf)) {
-        return fs.write(this.fd, this._writingBuf, this.release)
-      }
-      return fs.write(this.fd, this._writingBuf, 'utf8', this.release)
-    }
+    fsWriteSync = () => writeSyncWithPos(this.fd, this._writingBuf, this._pos)
+    fsWrite = () => writeWithPos(this.fd, this._writingBuf, this._writingPos !== null ? this._writingPos : this._pos, this.release)
   } else {
     throw new Error(`SonicBoom supports "${kContentModeUtf8}" and "${kContentModeBuffer}", but passed ${contentMode}`)
   }
@@ -246,6 +328,7 @@ function SonicBoom (opts) {
           }, BUSY_WRITE_TIMEOUT)
         }
       } else {
+        finishInFlightPos(this)
         this._writing = false
 
         this.emit('error', err)
@@ -261,10 +344,21 @@ function SonicBoom (opts) {
     // 1 retry and maxWriteRetries could never trigger.
     if (n > 0) {
       this._writeRetries = 0
+      if (this._writingPos !== null) {
+        this._writingPos += n
+        if (this._nextPos === null) {
+          this._pos = this._writingPos
+        }
+      } else if (this._pos !== null) {
+        this._pos += n
+      }
     }
     const releasedBufObj = releaseWritingBuf(this._writingBuf, this._len, n)
     this._len = releasedBufObj.len
     this._writingBuf = releasedBufObj.writingBuf
+    if (!this._writingBuf.length) {
+      finishInFlightPos(this)
+    }
 
     // Emit 'write' after the written bytes have been released so that a
     // listener calling flushSync() sees a consistent state with no I/O in
@@ -298,6 +392,9 @@ function SonicBoom (opts) {
       try {
         do {
           const n = fsWriteSync()
+          if (n > 0 && this._pos !== null) {
+            this._pos += n
+          }
           const releasedBufObj = releaseWritingBuf(this._writingBuf, this._len, n)
           this._len = releasedBufObj.len
           this._writingBuf = releasedBufObj.writingBuf
@@ -442,6 +539,7 @@ function write (data) {
 
   if (
     bufs.length === 0 ||
+    Buffer.isBuffer(bufs[bufs.length - 1]) ||
     Buffer.byteLength(bufs[bufs.length - 1]) + dataLen > this.maxWrite
   ) {
     bufs.push(data)
@@ -754,25 +852,35 @@ function endFlushSyncRetry (sonic) {
 
 function flushSync () {
   const state = beginFlushSync(this)
+  const inFlight = state === kFlushSyncInFlight
+  let remainingInFlight = 0
+  let buf = ''
 
   try {
     // Unless an fs.write() of _writingBuf is in flight, its unwritten
     // remainder must be written first to preserve ordering.
-    if (state !== kFlushSyncInFlight && this._writingBuf.length > 0) {
-      this._bufs.unshift(this._writingBuf)
-      this._writingBuf = ''
+    if (!inFlight) {
+      if (this._writingBuf.length > 0) {
+        if (this._pos !== null) {
+          remainingInFlight = writingBufByteLength(this._writingBuf)
+        }
+        this._bufs.unshift(this._writingBuf)
+        this._writingBuf = ''
+      } else {
+        finishInFlightPos(this)
+      }
     }
 
-    let buf = ''
     while (this._bufs.length || buf.length) {
       if (buf.length <= 0) {
         buf = this._bufs[0]
       }
       try {
-        const n = Buffer.isBuffer(buf)
-          ? fs.writeSync(this.fd, buf)
-          : fs.writeSync(this.fd, buf, 'utf8')
+        const n = writeSyncWithPos(this.fd, buf, getFlushSyncPos(this, inFlight))
         this._writeRetries = 0
+        if (n > 0 && this._pos !== null) {
+          remainingInFlight = advanceFlushSyncPos(this, inFlight, remainingInFlight, n)
+        }
         const releasedBufObj = releaseWritingBuf(buf, this._len, n)
         buf = releasedBufObj.writingBuf
         this._len = releasedBufObj.len
@@ -786,6 +894,14 @@ function flushSync () {
         }
         const retriesExhausted = this.maxWriteRetries > 0 && this._writeRetries > this.maxWriteRetries
         if (!shouldRetry || retriesExhausted || !this.retryEAGAIN(err, buf.length, this._len - buf.length)) {
+          if (buf.length > 0 && !this.destroyed) {
+            if (!inFlight && remainingInFlight > 0) {
+              this._writingBuf = buf
+              this._bufs.shift()
+            } else {
+              this._bufs[0] = buf
+            }
+          }
           throw err
         }
 
@@ -805,24 +921,36 @@ function flushSync () {
 
 function flushBufferSync () {
   const state = beginFlushSync(this)
+  const inFlight = state === kFlushSyncInFlight
+  let remainingInFlight = 0
+  let buf = kEmptyBuffer
 
   try {
     // Unless an fs.write() of _writingBuf is in flight, its unwritten
     // remainder must be written first to preserve ordering.
-    if (state !== kFlushSyncInFlight && this._writingBuf.length > 0) {
-      this._bufs.unshift([this._writingBuf])
-      this._lens.unshift(this._writingBuf.length)
-      this._writingBuf = kEmptyBuffer
+    if (!inFlight) {
+      if (this._writingBuf.length > 0) {
+        if (this._pos !== null) {
+          remainingInFlight = this._writingBuf.length
+        }
+        this._bufs.unshift([this._writingBuf])
+        this._lens.unshift(this._writingBuf.length)
+        this._writingBuf = kEmptyBuffer
+      } else {
+        finishInFlightPos(this)
+      }
     }
 
-    let buf = kEmptyBuffer
     while (this._bufs.length || buf.length) {
       if (buf.length <= 0) {
         buf = mergeBuf(this._bufs[0], this._lens[0])
       }
       try {
-        const n = fs.writeSync(this.fd, buf)
+        const n = fs.writeSync(this.fd, buf, 0, buf.length, getFlushSyncPos(this, inFlight))
         this._writeRetries = 0
+        if (n > 0 && this._pos !== null) {
+          remainingInFlight = advanceFlushSyncPos(this, inFlight, remainingInFlight, n)
+        }
         buf = buf.subarray(n)
         this._len = Math.max(this._len - n, 0)
         if (buf.length <= 0) {
@@ -836,6 +964,16 @@ function flushBufferSync () {
         }
         const retriesExhausted = this.maxWriteRetries > 0 && this._writeRetries > this.maxWriteRetries
         if (!shouldRetry || retriesExhausted || !this.retryEAGAIN(err, buf.length, this._len - buf.length)) {
+          if (buf.length > 0 && !this.destroyed) {
+            if (!inFlight && remainingInFlight > 0) {
+              this._writingBuf = buf
+              this._bufs.shift()
+              this._lens.shift()
+            } else {
+              this._bufs[0] = [buf]
+              this._lens[0] = buf.length
+            }
+          }
           throw err
         }
 
@@ -865,15 +1003,14 @@ function actualWrite () {
 
   if (this.sync) {
     try {
-      const written = Buffer.isBuffer(this._writingBuf)
-        ? fs.writeSync(this.fd, this._writingBuf)
-        : fs.writeSync(this.fd, this._writingBuf, 'utf8')
+      const written = writeSyncWithPos(this.fd, this._writingBuf, this._pos)
       release(null, written)
     } catch (err) {
       release(err)
     }
   } else {
-    fs.write(this.fd, this._writingBuf, release)
+    this._writingPos = this._writingPos !== null ? this._writingPos : this._pos
+    writeWithPos(this.fd, this._writingBuf, this._writingPos, release)
   }
 }
 
@@ -884,7 +1021,7 @@ function actualWriteBuffer () {
 
   if (this.sync) {
     try {
-      const written = fs.writeSync(this.fd, this._writingBuf)
+      const written = fs.writeSync(this.fd, this._writingBuf, 0, this._writingBuf.length, this._pos)
       release(null, written)
     } catch (err) {
       release(err)
@@ -896,7 +1033,8 @@ function actualWriteBuffer () {
     if (kCopyBuffer) {
       this._writingBuf = Buffer.from(this._writingBuf)
     }
-    fs.write(this.fd, this._writingBuf, release)
+    this._writingPos = this._writingPos !== null ? this._writingPos : this._pos
+    fs.write(this.fd, this._writingBuf, 0, this._writingBuf.length, this._writingPos, release)
   }
 }
 
