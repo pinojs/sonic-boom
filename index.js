@@ -955,10 +955,7 @@ function actualClose (sonic) {
   function done (err) {
     if (err) {
       sonic.emit('error', err)
-      return
-    }
-
-    if (sonic._ending && !sonic._writing) {
+    } else if (sonic._ending && !sonic._writing) {
       sonic.emit('finish')
     }
     sonic.emit('close')

@@ -4,6 +4,7 @@ const test = require('node:test')
 const { join } = require('node:path')
 const { fork } = require('node:child_process')
 const fs = require('node:fs')
+const proxyquire = require('proxyquire')
 const SonicBoom = require('../')
 const { file } = require('./helper')
 
@@ -99,3 +100,26 @@ for (const sync in [true, false]) {
     })
   })
 }
+
+test('end emits close after a close error without emitting finish', (t, end) => {
+  const error = new Error('close failed')
+  const fakeFs = Object.create(fs)
+  fakeFs.close = (fd, cb) => fs.close(fd, () => cb(error))
+
+  const SonicBoom = proxyquire('../', { 'node:fs': fakeFs })
+  const stream = new SonicBoom({ fd: fs.openSync(file(), 'w') })
+  const events = []
+
+  stream.on('finish', () => events.push('finish'))
+  stream.on('close', () => events.push('close'))
+  stream.on('error', (err) => {
+    t.assert.strictEqual(err, error)
+    events.push('error')
+    setImmediate(() => {
+      t.assert.deepStrictEqual(events, ['error', 'close'])
+      end()
+    })
+  })
+
+  stream.end()
+})
