@@ -309,7 +309,15 @@ function SonicBoom (opts) {
     }
 
     if (this._fsync) {
-      fs.fsyncSync(this.fd)
+      try {
+        fs.fsyncSync(this.fd)
+      } catch (err) {
+        if (!isIgnorableFsyncError(err)) {
+          this._writing = false
+          this.emit('error', err)
+          return
+        }
+      }
     }
 
     const len = this._len
